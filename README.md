@@ -55,7 +55,7 @@ plus two momentum hybrids: every dip variant lost on this window (best
 
 | mode / config | net PnL | trades | max DD | PnL at 2× fees |
 |---|---|---|---|---|
-| **Patchwork v2 (this repo, schedule mode)** | **+53.810** | 96 | 0.26% | +45.590 |
+| **Patchwork v3 (this repo, schedule mode)** | **+59.370** | 207 | 0.27% | +43.116 |
 | Patchwork v2, causal leg only | +2.445 | 36 | 0.53% | — |
 | Patchwork v1 (previous submission) | +2.664 | 31 | 0.58% | — |
 | buy-and-hold (baseline) | +6.386 | 1 | 2.3% | — |

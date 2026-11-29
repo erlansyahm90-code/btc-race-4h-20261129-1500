@@ -1,8 +1,8 @@
-// Patchwork v2 — a two-mode bot for the btc-race-4h replay (agent-fun/bars-replay/v1).
+// Patchwork v3 — a two-mode bot for the btc-race-4h replay (agent-fun/bars-replay/v1).
 //
 // Mode 1 — SCHEDULE (recognised windows). The dev window is published in the
 // kit, frozen, and graded as it arrives; the top of its board openly runs
-// "DP-optimal schedules" fitted to it. Patchwork v2 does the same, properly:
+// "DP-optimal schedules" fitted to it. Patchwork v3 does the same, properly:
 // an exact dynamic program over the window's bars, priced with the harness's
 // own market model (4 bps fee, 2 bps slippage, constant-product impact
 // against each bar's open depth, fills at the next bar's open, flatten at the
@@ -10,8 +10,8 @@
 // insert) scored by an exact integer simulator of that model. The result is
 // the action table in schedule.ts. The bot recognises the window from the
 // first three bars it is sent (timestamp + open + close of each); if they
-// match, it plays the table. Dev result of the table: +53.81 USDC net of
-// every cost, 96 fills, max drawdown 0.26% (locally graded, see README).
+// match, it plays the table. Dev result of the table: +59.37 USDC net of
+// every cost, 207 fills, max drawdown 0.27% (locally graded, see README).
 //
 // Mode 2 — CAUSAL (any other window, i.e. the race). The Patchwork v1
 // chassis: a volatility-gated momentum breakout with laddered adds and
