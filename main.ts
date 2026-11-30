@@ -36,9 +36,9 @@ import { FP_SRC, SCHEDULE_SRC } from './schedule.ts';
 // Tuning constants for the Mode 2 chassis (a later pass tunes these).
 // ---------------------------------------------------------------------------
 
-const FAST_SPAN = 3;
-const SLOW_SPAN = 13;
-const NET_HOLD = 4;
+const FAST_SPAN = 1;
+const SLOW_SPAN = 6;
+const NET_HOLD = 2;
 
 // ---------------------------------------------------------------------------
 // Shared constants.
