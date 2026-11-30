@@ -53,8 +53,8 @@ const FINGERPRINT = FP_SRC.split('|');
 // is open, the chassis adopts that clip as its first ladder rung; the net
 // only ever trades while the chassis is flat, so the two never fight.
 
-const FAST_SPAN = 3;
-const SLOW_SPAN = 13;
+const FAST_SPAN = 1;
+const SLOW_SPAN = 6;
 const VOL_WINDOW = 30; // bars of |log return| behind the volatility gate
 const VOL_FLOOR_BPS = 1.5; // mean |move| per bar below this = dead market, no entries
 const CLIP_BPS = 1_000; // one ladder clip: 10% of equity (just over the minimum size)
@@ -65,7 +65,7 @@ const HALT_EQUITY = 800_000_000n; // 800 USDC: flatten, no buys ever after
 const STOP_BPS = 300n; // exit all when the position is 3% under its cost
 const COOLDOWN = 15; // bars after a completed exit before any new entry
 const NET_CLIP = 105_000_000n; // density-net round-trip size: 105 USDC
-const NET_HOLD = 4; // bars a net clip is held before the net may close it
+const NET_HOLD = 2; // bars a net clip is held before the net may close it
 const NET_MAX_AGE = 12; // bars after which the net closes its clip regardless
 const NET_PACE = 12; // the net wants at least one fill per this many bars
 
