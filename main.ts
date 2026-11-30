@@ -40,7 +40,7 @@ const FAST_SPAN = 3;
 const SLOW_SPAN = 13;
 const NET_HOLD = 2;
 /** The EMA gap, in bps of price, a trend must clear before it counts as long. */
-const SPREAD_MIN_BPS = 12;
+const SPREAD_MIN_BPS = 16;
 /** A held trend is only abandoned once the EMA gap falls to this, in bps. */
 const SPREAD_EXIT_BPS = 0;
 
@@ -58,17 +58,17 @@ const CAUSAL_SLIPPAGE_BPS = 500;
 const MIN_BUY_QUOTE = 100_000_000n;
 /** The density net never moves more than this much value in one trade. */
 const NET_CLIP_QUOTE = 130_000_000n;
-/** One laddered entry clip for the causal chassis: 150 USDC. */
-const ENTRY_CLIP_QUOTE = 150_000_000n;
+/** One laddered entry clip for the causal chassis: 100 USDC. */
+const ENTRY_CLIP_QUOTE = 100_000_000n;
 /** The causal chassis builds toward this share of equity, in percent. */
-const TARGET_WEIGHT_PERCENT = 40n;
+const TARGET_WEIGHT_PERCENT = 30n;
 /** Equity brake: at or below this share of the start, no new momentum buys. */
 const BRAKE_PERCENT = 90n;
 /** Hard halt: at or below this share of the start, flatten and stop. */
 const HALT_PERCENT = 80n;
-/** The guardrail window: ~20 trades wanted in any 240 bars; aim for 21. */
+/** The guardrail window: ~20 trades wanted in any 240 bars; aim for 23. */
 const PACE_WINDOW_BARS = 240;
-const PACE_TARGET_TRADES = 21;
+const PACE_TARGET_TRADES = 23;
 
 // The parsed schedule: bar index -> its orders, each ["buy", notional] or
 // ["sell", fraction_bps], kept in their listed order. SCHEDULE_SRC encodes
