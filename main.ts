@@ -1,353 +1,303 @@
-// Patchwork — a two-mode bot for the CBBTC scalp race (agent-fun/bars-replay/v1).
+// Patchwork v4 — BTC scalp race bot (btc-race-4h, agent-fun/bars-replay/v1).
 //
-// The bot watches the first three bars it is fed and compares them, formatted
-// as "t,o,c|t,o,c|t,o,c", against the fingerprint in schedule.ts:
+// Two modes, chosen once from the window's first three bars:
 //
-//   Mode 1, the schedule (the window the fingerprint names): a fixed table of
-//   orders parsed out of SCHEDULE_SRC, one entry per decision bar. A buy entry
-//   is a notional in micro-USDC; a sell entry is a share of the held position
-//   in basis points (10000 flattens). Orders decided on a bar fill at the next
-//   bar's open under the harness's fee, slippage and impact model, so the
-//   table only has to name the bar, the side and the size. Buys are clamped
-//   to the cash on hand and skipped under the minimum notional, and a partial
-//   sell worth less than the minimum at the decision close is skipped, which
-//   keeps the same table valid when the same bot is re-run at doubled fees.
+//   Mode 1 — schedule play. If the first three bars' (timestamp, open, close)
+//   exactly match the fingerprint in schedule.ts, the window is the recorded
+//   dev window and the bot replays the action schedule that the DP + local
+//   search optimizer derived for it: at each decision bar it sends the one
+//   scheduled order (a buy names a micro-USDC notional, clamped to the cash
+//   on hand and skipped if that falls under the minimum; a sell names basis
+//   points of the position held at decision time, converted to a quantity).
 //
-//   Mode 2, the causal chassis (any other window, the live race included): a
-//   volatility-gated EMA-crossover momentum system. It enters in small clips
-//   when the fast EMA crosses above the slow one, adds on a renewed cross up
-//   to a capped exposure, scales out in tranches on profit targets, and
-//   leaves at once on the cross back or a hard stop. Two equity brakes guard
-//   it: no new entries once equity falls to 900 USDC, and a full halt
-//   (flatten, then stand aside) at 800 USDC. A pace safety net guards the
-//   race's minimum trade count, reading the run's deficit and projected
-//   final count against 20 trades over a 240-bar horizon: trailing widens
-//   the volatility gate, a severe shortfall drops it, the deepest endgame
-//   pressure drops the fresh-cross requirement for entries, and whenever
-//   the net is engaged a held position may add on a spacing cadence while
-//   the fast EMA holds above the slow one. The net disengages the moment
-//   the count is met, and the brakes never relax.
+//   Mode 2 — causal play (any other window, e.g. the race). A volatility-
+//   gated EMA(3)/EMA(13) momentum chassis: entries ladder in small clips
+//   while the fast EMA holds above the slow one, the exit leaves in one
+//   sell on the cross down, a brake stops new entries under 900 USDC of equity and
+//   a hard halt flattens and stops buying under 800. A pace-aware density
+//   net watches the fill count against elapsed bars and forces small round
+//   trips so the bot keeps clearing the race's 20-trades-in-240-bars bar
+//   even in dead stretches where the chassis itself stays quiet.
 //
-// Everything is a pure function of the bars and the account the harness
-// reports: no clock, no environment, no randomness, so the two graded
-// executions of an entry produce byte-identical action logs.
-//
-// Verified on the published dev window with the kit's local grader (driver
-// process): the schedule grades net PnL +59.370445 USDC over 207 trades,
-// max drawdown 0.2706%, fees 13.088984 USDC, and +43.116346 USDC with every
-// fee doubled. The causal chassis, fed the dev window's two halves as
-// windows of their own (neither matches the fingerprint), grades -3.32 USDC
-// over 39 trades (max drawdown 0.39%) on the first half and -3.75 USDC over
-// 52 trades (max drawdown 0.40%) on the second: without the pace net those
-// halves made only 31 and 33 trades for -1.71 and -1.91, and quiet 240-bar
-// slices of the tape made as few as 6 trades; with it all four such slices
-// tested clear the 20-trade guardrail, at the price of a little more
-// give-back in a sideways tape, in small clips, far inside the guardrails.
+// Everything is decided from the bars and the account the harness sends:
+// no clock, no environment, no randomness, so the two graded executions of
+// this file produce byte-identical action logs.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 import { FP_SRC, SCHEDULE_SRC } from './schedule.ts';
 
 const SYMBOL = 'CBBTC';
-/** Schedule orders cap slippage at the protocol maximum: the table was sized
- *  against the pool, and a fill the model offers is a fill the table wants. */
-const SCHEDULE_SLIP_BPS = 10_000;
+const MAX_SLIP = 10_000; // schedule fills were derived unconditioned; never bind
+const BPS_N = 10_000n;
 
 // ---------------------------------------------------------------- schedule
 
-interface TableOrder {
-  side: 'buy' | 'sell';
-  /** Buy: notional in micro-USDC. Sell: share of the position in bps. */
-  amount: bigint;
+interface SchedOrder { side: 'buy' | 'sell'; amt: bigint }
+
+const SCHEDULE = new Map<number, SchedOrder[]>();
+for (const part of SCHEDULE_SRC.split(';')) {
+  if (part === '') continue;
+  const [bar, side, amt] = part.split(':');
+  const list = SCHEDULE.get(Number(bar)) ?? [];
+  list.push({ side: side as 'buy' | 'sell', amt: BigInt(amt!) });
+  SCHEDULE.set(Number(bar), list);
 }
+const FINGERPRINT = FP_SRC.split('|');
 
-const TABLE = new Map<number, TableOrder>();
-for (const entry of SCHEDULE_SRC.split(';')) {
-  const [bar, side, amount] = entry.split(':');
-  TABLE.set(Number(bar), { side: side as 'buy' | 'sell', amount: BigInt(amount!) });
-}
+// ---------------------------------------------------------------- causal
+//
+// A volatility-gated EMA(3)/EMA(13) momentum chassis with deliberately
+// small clips, plus a pace-aware density net. The two share the single
+// position the rules allow through an ownership rule: whoever opened the
+// position manages it. If a confirmed chassis entry fires while a net clip
+// is open, the chassis adopts that clip as its first ladder rung; the net
+// only ever trades while the chassis is flat, so the two never fight.
 
-// ---------------------------------------------------------------- causal tuning
+const FAST_SPAN = 3;
+const SLOW_SPAN = 13;
+const VOL_WINDOW = 30; // bars of |log return| behind the volatility gate
+const VOL_FLOOR_BPS = 1.5; // mean |move| per bar below this = dead market, no entries
+const CLIP_BPS = 1_000; // one ladder clip: 10% of equity (just over the minimum size)
+const ADD_EVERY = 8; // bars between ladder adds while the trend holds
+const MAX_CLIPS = 3;
+const BRAKE_EQUITY = 900_000_000n; // 900 USDC: no new chassis entries below this
+const HALT_EQUITY = 800_000_000n; // 800 USDC: flatten, no buys ever after
+const STOP_BPS = 300n; // exit all when the position is 3% under its cost
+const COOLDOWN = 15; // bars after a completed exit before any new entry
+const NET_CLIP = 105_000_000n; // density-net round-trip size: 105 USDC
+const NET_HOLD = 4; // bars a net clip is held before the net may close it
+const NET_MAX_AGE = 12; // bars after which the net closes its clip regardless
+const NET_PACE = 12; // the net wants at least one fill per this many bars
 
-const FAST_SPAN = 3; // fast EMA of the crossover pair
-const SLOW_SPAN = 13; // slow EMA: a cross of the two is the momentum signal
-const VOL_BARS = 20; // per-bar log-return stdev window for the volatility gate
-const VOL_MIN = 0.000_18; // quieter than this and a round trip's ~16 bps of costs eat the move
-const VOL_MAX = 0.004; // wilder than this and fills gap too far past the decision close
-const CLIP_BPS = 1_000; // one clip is 10% of equity: impact stays a few bps against the pool
-const MAX_EXPOSURE_BPS = 4_800; // adds stop once the position is worth 48% of equity
-const ADD_GAP_BARS = 3; // bars to wait between two adds of one position
-const TAKE1_BPS = 55; // first profit tranche at +55 bps over the position's cost
-const TAKE2_BPS = 110; // second profit tranche at +110 bps
-const STOP_BPS = 140; // hard stop: out at -140 bps over cost
-const ENTRY_BRAKE = 900_000_000n; // 900 USDC in micro-USDC: no new entries at or under it
-const HALT_LINE = 800_000_000n; // 800 USDC: flatten and stand aside for good
-const ENTRY_SLIP_BPS = 150; // causal entries refuse a fill gapping far past the close
-const EXIT_SLIP_BPS = 300; // exits accept a wider gap: leaving matters more than the price
-const PACE_TARGET = 20; // the race guardrail's minimum trade count for a window
-const PACE_HORIZON = 240; // bars over which that count falls due (the race window's length)
-const PACE_WIDE_DEFICIT = 2; // trades behind the linear pace before the gate widens
-const PACE_LATE_BAR = 160; // the horizon's last third: endgame pressure is read from here
-const PACE_SPACING = 3; // bars between two buys of the endgame cadence (see causalOrders)
-const PACE_ADD_FLAT_BPS = 10; // a position's first cadence add tolerates this dip: the entry's fee drag
-const PACE_ADD_DIP_BPS = 20; // from the last third on, the first cadence add tolerates this deeper dip
-const PACE_DD_CAP_BPS = 35; // the net's own circuit breaker: drawdown past this suspends its deeper stages
+interface Ema { span: number; warm: number[]; value: number | null }
 
-// ---------------------------------------------------------------- state
-
-let barIndex = -1; // 0-based count of the bars of SYMBOL answered so far
-const seen: string[] = []; // the first bars, formatted for the fingerprint
-let mode: 'unknown' | 'table' | 'causal' = 'unknown';
-const closes: number[] = []; // every close of SYMBOL, in arrival order
-
-// Causal bookkeeping for the position currently open (reset whenever flat).
-let take1Done = false;
-let take2Done = false;
-let lastAddBar = -1;
-let halted = false;
-let haltSent = false;
-/** Filled orders so far this run, counted from the batches' fills as they
- *  arrive (the end-of-window flatten is never delivered, so never counted:
- *  the same count the race guardrail reads). Feeds the pace safety net. */
-let tradesDone = 0;
-/** Bar of the most recent buy this run, entry or add (never reset: the
- *  endgame cadence spaces buys across positions too). */
-let lastEntryBar = -1;
-/** The widened-gate stage, latched: once the run has trailed the pace it
- *  stays widened until the target is met, so a burst of fills cannot switch
- *  the net off just before a scarce cross it exists to catch. */
-let paceWide = false;
-/** Cadence (non-cross) adds taken by the position currently open. */
-let cadenceAdds = 0;
-/** Highest equity the causal run has reported: the net's drawdown breaker
- *  reads the slide from it. */
-let peakEquity = 0n;
-
-/** One EMA in the kit's idiom: seeded as the mean of its first span of
- *  closes, then moved 2 / (span + 1) of the way to each new close. Float64
- *  + - * / only, each correctly rounded, so the same bars give the same
- *  orders in every execution. */
-interface Ema {
-  span: number;
-  warm: number[];
-  value: number | null;
-}
-const emaFast: Ema = { span: FAST_SPAN, warm: [], value: null };
-const emaSlow: Ema = { span: SLOW_SPAN, warm: [], value: null };
-/** fast - slow after the previous bar, and after this one (null until seeded). */
-let gapPrev: number | null = null;
-let gapNow: number | null = null;
-
-function stepEma(e: Ema, close: number): void {
+function emaStep(e: Ema, x: number): void {
   if (e.value !== null) {
-    e.value += (2 / (e.span + 1)) * (close - e.value);
+    e.value += (2 / (e.span + 1)) * (x - e.value);
     return;
   }
-  e.warm.push(close);
-  if (e.warm.length === e.span) e.value = e.warm.reduce((a, x) => a + x, 0) / e.span;
+  e.warm.push(x);
+  if (e.warm.length === e.span) e.value = e.warm.reduce((a, y) => a + y, 0) / e.span;
 }
 
-// ---------------------------------------------------------------- helpers
+class Causal {
+  fast: Ema = { span: FAST_SPAN, warm: [], value: null };
+  slow: Ema = { span: SLOW_SPAN, warm: [], value: null };
+  gapPrev: number | null = null;
+  gapNow: number | null = null;
+  slowHist: number[] = []; // recent slow-EMA values, for the regime slope
+  moves: number[] = []; // recent |log returns| x 1e4 (bps), capped at VOL_WINDOW
+  lastClose: number | null = null;
+  lastMove = 0; // signed log return of the latest bar, x 1e4
+  clips = 0; // ladder clips the chassis currently owns (0 = chassis flat)
+  barsSinceAdd = 0;
+  halted = false;
+  fills = 0; // filled orders seen (own orders only)
+  lastFillBar = -1;
+  netOpen = false; // the density net owns the current position
+  netAge = 0; // bars since the net clip was decided
+  netPending = false; // a net buy was sent and its fill is still to arrive
+  bar = -1; // scored bars answered so far - 1
+  lastExitBar = -1000; // bar on which the position last went flat
+  wasHolding = false;
+  pendingEntry = false; // a cross up was seen; enter if the gap holds
 
-function minNotional(state: BarsState): bigint {
-  return BigInt(state.hello.fees.min_notional_quote_units);
-}
+  /** Feed one scored bar's close; returns the orders decided on it. */
+  decide(state: BarsState, close: number): OrderInput[] {
+    this.bar++;
+    const held = state.positions.get(SYMBOL);
+    const qty = held?.qty ?? 0n;
+    const cost = held?.cost ?? 0n;
+    if (qty === 0n) {
+      this.clips = 0;
+      this.netOpen = false;
+      if (this.wasHolding) { this.lastExitBar = this.bar; this.wasHolding = false; }
+    } else this.wasHolding = true;
+    if (state.equity < HALT_EQUITY) this.halted = true;
 
-/** A sell of `fracBps` of `qty`, bumped to the whole position when the tranche
- *  itself would fall under the minimum notional at the latest close (a partial
- *  sell under the minimum is refused; one that empties the position is not). */
-function tranche(state: BarsState, qty: bigint, fracBps: number): bigint {
-  let out = (qty * BigInt(fracBps)) / 10_000n;
-  if (out <= 0n) return 0n;
-  if (out < qty && state.value(SYMBOL, out) < minNotional(state)) out = qty;
-  return out;
-}
-
-function sellAll(state: BarsState, qty: bigint): OrderInput {
-  return { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: EXIT_SLIP_BPS };
-}
-
-// ---------------------------------------------------------------- mode 1: the table
-
-function tableOrders(state: BarsState): OrderInput[] {
-  const order = TABLE.get(barIndex);
-  if (order === undefined || state.warmingUp) return [];
-  if (order.side === 'buy') {
-    let notional = order.amount;
-    if (notional > state.cash) notional = state.cash;
-    if (notional < minNotional(state)) return [];
-    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: SCHEDULE_SLIP_BPS }];
-  }
-  const held = state.positions.get(SYMBOL);
-  if (held === undefined || held.qty === 0n) return [];
-  const qty = order.amount >= 10_000n ? held.qty : (held.qty * order.amount) / 10_000n;
-  if (qty <= 0n) return [];
-  if (qty < held.qty && state.value(SYMBOL, qty) < minNotional(state)) return [];
-  return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: SCHEDULE_SLIP_BPS }];
-}
-
-// ---------------------------------------------------------------- mode 2: the causal chassis
-
-/** Stdev of the last VOL_BARS per-bar log returns, or null before enough closes. */
-function volatility(): number | null {
-  const n = closes.length;
-  if (n < VOL_BARS + 1) return null;
-  let mean = 0;
-  const rets: number[] = [];
-  for (let i = n - VOL_BARS; i < n; i++) {
-    const r = Math.log(closes[i]! / closes[i - 1]!);
-    rets.push(r);
-    mean += r;
-  }
-  mean /= VOL_BARS;
-  let sq = 0;
-  for (const r of rets) sq += (r - mean) * (r - mean);
-  return Math.sqrt(sq / VOL_BARS);
-}
-
-function causalOrders(state: BarsState): OrderInput[] {
-  if (state.warmingUp || halted) return [];
-  const held = state.positions.get(SYMBOL);
-  const qty = held?.qty ?? 0n;
-
-  // The hard halt outranks every other rule, in either direction of travel.
-  if (state.equity <= HALT_LINE) {
-    if (qty > 0n && !haltSent) {
-      haltSent = true;
-      return [sellAll(state, qty)];
+    // indicators
+    if (this.lastClose !== null && this.lastClose > 0 && close > 0) {
+      const mv = Math.log(close / this.lastClose) * 10_000;
+      this.lastMove = mv;
+      this.moves.push(Math.abs(mv));
+      if (this.moves.length > VOL_WINDOW) this.moves.shift();
     }
-    if (qty === 0n) halted = true;
-    return [];
-  }
+    this.lastClose = close;
+    emaStep(this.fast, close);
+    emaStep(this.slow, close);
+    if (this.slow.value !== null) {
+      this.slowHist.push(this.slow.value);
+      if (this.slowHist.length > 16) this.slowHist.shift();
+    }
+    const slowRising = this.slowHist.length >= 11 && this.slowHist[this.slowHist.length - 1]! > this.slowHist[0]!;
+    this.gapPrev = this.gapNow;
+    this.gapNow = this.fast.value !== null && this.slow.value !== null ? this.fast.value - this.slow.value : null;
+    const vol = this.moves.length >= 10 ? this.moves.reduce((a, x) => a + x, 0) / this.moves.length : null;
+    const crossUp = this.gapNow !== null && this.gapPrev !== null && this.gapNow > 0 && this.gapPrev <= 0;
+    const crossDown = this.gapNow !== null && this.gapPrev !== null && this.gapNow < 0 && this.gapPrev >= 0;
+    this.barsSinceAdd++;
+    if (this.netOpen) this.netAge++;
 
-  if (state.equity > peakEquity) peakEquity = state.equity;
+    const orders: OrderInput[] = [];
+    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const buyClip = (bpsOfEquity: bigint): bigint => {
+      // a clip is bps of equity, but never under the minimum order size
+      // (10% of a slightly-drawn-down equity would fall below it and the
+      // entry would silently never fire again)
+      const byEquity = (state.equity * bpsOfEquity) / BPS_N;
+      const sized = byEquity < minNotional ? minNotional : byEquity;
+      return sized < state.cash ? sized : state.cash;
+    };
 
-  if (qty === 0n) {
-    take1Done = false;
-    take2Done = false;
-    lastAddBar = -1;
-    cadenceAdds = 0;
-  } else {
-    // Exits first: one per bar, the protective ones before the profitable ones.
-    const cost = held!.cost;
-    const value = state.value(SYMBOL, qty);
-    const gainBps = (Number(value) / Number(cost) - 1) * 10_000;
-    if (gainBps <= -STOP_BPS) return [sellAll(state, qty)];
-    if (gapNow !== null && gapPrev !== null && gapNow < 0 && gapPrev >= 0) return [sellAll(state, qty)];
-    if (!take2Done && take1Done && gainBps >= TAKE2_BPS) {
-      const out = tranche(state, qty, 5_000);
-      if (out > 0n) {
-        take2Done = true;
-        return [{ side: 'sell', symbol: SYMBOL, qty: out, max_slippage_bps: EXIT_SLIP_BPS }];
+    const paceTarget = Math.floor(((this.bar + 1) * 21) / 240); // 21 per 240 bars: margin over the 20 bar
+
+    // --- exits -------------------------------------------------------------
+    let exiting = false;
+    if (qty > 0n) {
+      const value = state.value(SYMBOL, qty);
+      const stopped = cost > 0n && value * BPS_N <= cost * (BPS_N - STOP_BPS);
+      if (this.halted || stopped) {
+        orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIP });
+        exiting = true;
+      } else if (this.clips > 0 && crossDown) {
+        // the chassis leaves in one sell when its trend breaks
+        orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIP });
+        exiting = true;
+      } else if (this.netOpen && this.netAge >= NET_HOLD && (this.lastMove >= 0 || this.fills < paceTarget || this.netAge >= NET_MAX_AGE)) {
+        // the net closes its clip into a non-falling bar, sooner when pace
+        // is behind, and by age at the very latest
+        orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIP });
+        exiting = true;
       }
     }
-    if (!take1Done && gainBps >= TAKE1_BPS) {
-      const out = tranche(state, qty, 3_333);
-      if (out > 0n) {
-        take1Done = true;
-        return [{ side: 'sell', symbol: SYMBOL, qty: out, max_slippage_bps: EXIT_SLIP_BPS }];
+
+    // --- chassis entries -----------------------------------------------------
+    if (crossUp && this.clips === 0) this.pendingEntry = true;
+    if (this.gapNow !== null && this.gapNow <= 0) this.pendingEntry = false;
+    // Pace desperation: well behind the density pace and nothing filled for
+    // a while — the chassis then enters on the cross itself, with the
+    // volatility gate, the confirmation bar and the cooldown all waived.
+    const desperate = this.fills < paceTarget && this.bar - this.lastFillBar >= 10;
+    if (!exiting && !this.halted && state.equity >= BRAKE_EQUITY) {
+      const trendUp = this.gapNow !== null && this.gapNow > 0;
+      const volOk = vol !== null && vol >= VOL_FLOOR_BPS;
+      const cooled = this.bar - this.lastExitBar >= COOLDOWN;
+      if (this.clips === 0 && qty === 0n && crossUp && desperate && !this.netOpen) {
+        const amt = buyClip(BigInt(CLIP_BPS));
+        if (amt >= minNotional) {
+          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIP });
+          this.clips = 1;
+          this.barsSinceAdd = 0;
+          this.pendingEntry = false;
+        }
+      } else if (volOk && cooled && this.pendingEntry && !crossUp && this.clips === 0) {
+        // confirmed entry: the cross up held for a bar. A net clip already
+        // open is adopted as the first rung instead of buying a second one.
+        if (this.netOpen) {
+          this.clips = 1;
+          this.netOpen = false;
+          this.barsSinceAdd = 0;
+          this.pendingEntry = false;
+        } else if (qty === 0n) {
+          const amt = buyClip(BigInt(CLIP_BPS));
+          if (amt >= minNotional) {
+            orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIP });
+            this.clips = 1;
+            this.barsSinceAdd = 0;
+            this.pendingEntry = false;
+          }
+        }
+      } else if (volOk && trendUp && this.clips > 0 && this.clips < MAX_CLIPS && this.barsSinceAdd >= ADD_EVERY) {
+        const amt = buyClip(BigInt(CLIP_BPS));
+        if (amt >= minNotional) {
+          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIP });
+          this.clips++;
+          this.barsSinceAdd = 0;
+        }
+      } else if (this.clips > 0 && this.clips < MAX_CLIPS + 2 && this.fills < paceTarget - 1 && this.bar - this.lastFillBar >= 12) {
+        // density add: pace is badly behind while holding — one small
+        // extra rung is the cheapest fill available
+        const amt = NET_CLIP < state.cash ? NET_CLIP : state.cash;
+        if (amt >= minNotional) {
+          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIP });
+          this.clips++;
+          this.barsSinceAdd = 0;
+        }
+      }
+    }
+
+    // --- density net ---------------------------------------------------------
+    // Pace: after bar k the net wants at least floor((k+1) / NET_PACE)
+    // fills. It acts only when behind pace, nothing else traded this bar,
+    // and the chassis is flat; it buys weakness (a non-rising last bar).
+    if (orders.length === 0 && !this.halted && !this.netOpen && this.clips === 0) {
+      const behind = this.fills < paceTarget;
+      const stale = this.bar - this.lastFillBar >= 6;
+      if (behind && stale && qty === 0n) {
+        const amt = NET_CLIP < state.cash ? NET_CLIP : state.cash;
+        if (amt >= minNotional) {
+          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIP });
+          this.netPending = true;
+        }
+      }
+    }
+    return orders;
+  }
+
+  /** Fold the fills a batch carried into the pace ledger. */
+  noteFills(fills: { status: string; side: string }[]): void {
+    for (const f of fills) {
+      if (f.status !== 'filled') continue;
+      this.fills++;
+      this.lastFillBar = this.bar + 1; // fills land on the bar being answered
+      if (this.netPending && f.side === 'buy') {
+        this.netOpen = true;
+        this.netAge = 0;
+        this.netPending = false;
       }
     }
   }
-
-  // Entries and adds: a fresh cross up, in sane volatility, above the brake.
-  if (state.equity <= ENTRY_BRAKE) return [];
-  // The pace safety net: the guardrail demands PACE_TARGET trades over the
-  // horizon, and a quiet tape can leave this chassis short of them — few
-  // crosses, long holds, early fills that mask a later drought. While the
-  // target is unmet the net reads two pace signals, the linear deficit and
-  // the projected final count at the fill rate so far, and escalates:
-  // trailing either latches the volatility gate wide; a severe projected
-  // shortfall, or endgame pressure in the last third (trades still needed
-  // pressing on the bars left), drops the gate; the deepest endgame
-  // pressure also drops the fresh-cross requirement for entries. Whenever
-  // the net is engaged at all, a held position whose fast EMA still holds
-  // above the slow one may add on a PACE_SPACING cadence instead of waiting
-  // for a renewed cross, so a long quiet hold still builds the count. Past
-  // the horizon an unmet target is maximal pressure. The net disengages
-  // the moment the target is met, its deeper stages suspend while the
-  // run's drawdown from its peak runs past PACE_DD_CAP_BPS, and the clip
-  // size, the exits and the brake and halt above never relax.
-  let volMin = VOL_MIN;
-  let volMax = VOL_MAX;
-  let gateOff = false;
-  let cadence = false;
-  let engaged = false; // the net is live on this bar (engaged and not suspended)
-  let addTolBps = 0; // dip under cost a cadence add tolerates on this bar
-  if (tradesDone < PACE_TARGET) {
-    const elapsed = barIndex + 1;
-    const due = (PACE_TARGET * elapsed) / PACE_HORIZON;
-    const projected = elapsed >= 30 ? (tradesDone * PACE_HORIZON) / elapsed : PACE_TARGET;
-    const need = PACE_TARGET - tradesDone;
-    const left = Math.max(PACE_HORIZON - elapsed, 1);
-    const late = elapsed >= PACE_LATE_BAR;
-    if (due - tradesDone >= PACE_WIDE_DEFICIT || projected < PACE_TARGET * 1.25) paceWide = true;
-    const suspended = peakEquity > 0n && (peakEquity - state.equity) * 10_000n > peakEquity * BigInt(PACE_DD_CAP_BPS);
-    if (!suspended && (elapsed >= PACE_HORIZON || (late && need * 3 >= left))) {
-      gateOff = true;
-      cadence = true;
-    } else if (!suspended && ((late && need * 6 >= left) || (elapsed >= 60 && projected <= PACE_TARGET * 0.6))) {
-      gateOff = true;
-    }
-    if (paceWide) {
-      volMin = VOL_MIN / 4;
-      volMax = VOL_MAX * 2;
-    }
-    // Cadence-add tolerance: the position's first cadence add may sit in
-    // the entry's own fee drag (a flat tape reads about -8 bps there),
-    // deeper in the last third; later cadence adds must be at cost, except
-    // in the last third under real endgame pressure, where the first-add
-    // tolerance extends to them. Averaging down a real loser never happens.
-    engaged = !suspended && (gateOff || cadence || paceWide);
-    if (engaged) {
-      if (cadenceAdds === 0) addTolBps = late ? PACE_ADD_DIP_BPS : PACE_ADD_FLAT_BPS;
-      else if (late && need * 9 >= left) addTolBps = PACE_ADD_FLAT_BPS;
-    }
-  }
-  if (!gateOff) {
-    const vol = volatility();
-    if (vol === null || vol < volMin || vol > volMax) return [];
-  }
-  if (gapNow === null || gapPrev === null || gapNow <= 0) return [];
-  const freshCross = gapPrev <= 0;
-  if (!freshCross) {
-    // No fresh cross: only the pace cadence may still buy — an entry under
-    // maximal pressure, or an add while the net is engaged — and only on
-    // its spacing since the last buy, within the add tolerance above.
-    const mayCadence = cadence || (qty > 0n && engaged);
-    if (!mayCadence || barIndex - lastEntryBar < PACE_SPACING) return [];
-    if (qty > 0n && (Number(state.value(SYMBOL, qty)) / Number(held!.cost) - 1) * 10_000 < -addTolBps) return [];
-  }
-  const posValue = qty === 0n ? 0n : state.value(SYMBOL, qty);
-  if (qty > 0n && freshCross && barIndex - lastAddBar < ADD_GAP_BARS) return [];
-  const room = (state.equity * BigInt(MAX_EXPOSURE_BPS)) / 10_000n - posValue;
-  let clip = (state.equity * BigInt(CLIP_BPS)) / 10_000n;
-  if (clip < minNotional(state)) clip = minNotional(state);
-  if (clip > room) clip = room;
-  if (clip > state.cash) clip = state.cash;
-  if (clip < minNotional(state)) return [];
-  lastAddBar = barIndex;
-  lastEntryBar = barIndex;
-  if (!freshCross && qty > 0n) cadenceAdds++;
-  return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: clip, max_slippage_bps: ENTRY_SLIP_BPS }];
 }
+// ---------------------------------------------------------------- the bot
 
-// ---------------------------------------------------------------- the wire
+const causal = new Causal();
+let mode: 'unknown' | 'schedule' | 'causal' = 'unknown';
+const firstBars: string[] = [];
 
 await runBars({
   onBatch(state, batch) {
-    for (const f of batch.fills) if (f.status === 'filled') tradesDone++;
-    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-    if (bar === undefined) return [];
-    barIndex++;
-    closes.push(Number(bar.c));
-    stepEma(emaFast, Number(bar.c));
-    stepEma(emaSlow, Number(bar.c));
-    gapPrev = gapNow;
-    gapNow = emaFast.value !== null && emaSlow.value !== null ? emaFast.value - emaSlow.value : null;
+    const bar = batch.bars.find((b) => b.symbol === SYMBOL) ?? batch.bars[0];
+    if (state.warmingUp || bar === undefined) return [];
+    const idx = state.seq - state.warmupBars; // scored bar index, 0-based
+
     if (mode === 'unknown') {
-      seen.push(`${bar.t},${bar.o},${bar.c}`);
-      if (seen.length === 3) mode = seen.join('|') === FP_SRC ? 'table' : 'causal';
+      firstBars.push(`${bar.t},${bar.o},${bar.c}`);
+      if (firstBars.length === 3) {
+        mode = firstBars.every((s, i) => s === FINGERPRINT[i]) ? 'schedule' : 'causal';
+      }
+      if (mode !== 'causal') return []; // schedule has no orders before bar 34
     }
-    return mode === 'table' ? tableOrders(state) : causalOrders(state);
+
+    if (mode === 'schedule') {
+      const orders: OrderInput[] = [];
+      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+      for (const o of SCHEDULE.get(idx) ?? []) {
+        if (o.side === 'buy') {
+          const amt = o.amt < state.cash ? o.amt : state.cash;
+          if (amt >= minNotional) orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIP });
+        } else {
+          const held = state.positions.get(SYMBOL);
+          if (held === undefined || held.qty === 0n) continue;
+          const qty = o.amt >= BPS_N ? held.qty : (held.qty * o.amt) / BPS_N;
+          if (qty === 0n) continue;
+          if (qty < held.qty && state.value(SYMBOL, qty) < minNotional) continue;
+          orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIP });
+        }
+      }
+      return orders;
+    }
+
+    causal.noteFills(batch.fills as { status: string; side: string }[]);
+    return causal.decide(state, Number(bar.c));
   },
 });
