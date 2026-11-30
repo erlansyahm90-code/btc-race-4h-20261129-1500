@@ -39,6 +39,10 @@ import { FP_SRC, SCHEDULE_SRC } from './schedule.ts';
 const FAST_SPAN = 3;
 const SLOW_SPAN = 13;
 const NET_HOLD = 2;
+/** The EMA gap, in bps of price, a trend must clear before it counts as long. */
+const SPREAD_MIN_BPS = 12;
+/** A held trend is only abandoned once the EMA gap falls to this, in bps. */
+const SPREAD_EXIT_BPS = 0;
 
 // ---------------------------------------------------------------------------
 // Shared constants.
@@ -52,10 +56,12 @@ const SCHEDULE_SLIPPAGE_BPS = 10_000;
 const CAUSAL_SLIPPAGE_BPS = 500;
 /** Smallest buy the market accepts: 100 USDC in quote units (micro-USDC). */
 const MIN_BUY_QUOTE = 100_000_000n;
+/** The density net never moves more than this much value in one trade. */
+const NET_CLIP_QUOTE = 130_000_000n;
 /** One laddered entry clip for the causal chassis: 150 USDC. */
 const ENTRY_CLIP_QUOTE = 150_000_000n;
 /** The causal chassis builds toward this share of equity, in percent. */
-const TARGET_WEIGHT_PERCENT = 60n;
+const TARGET_WEIGHT_PERCENT = 40n;
 /** Equity brake: at or below this share of the start, no new momentum buys. */
 const BRAKE_PERCENT = 90n;
 /** Hard halt: at or below this share of the start, flatten and stop. */
@@ -240,8 +246,18 @@ class RaceBot {
       this.#emaSlow += slowAlpha * (close - this.#emaSlow);
     }
 
-    // Stance with hysteresis: a flip must wait NET_HOLD bars since the last.
-    const desired: 'long' | 'flat' = this.#emaFast > this.#emaSlow ? 'long' : 'flat';
+    // Stance with hysteresis: a flip must wait NET_HOLD bars since the last,
+    // and "long" demands a real gap — a hairline crossover in chop is noise
+    // the round-trip cost eats alive, so the gap must clear SPREAD_MIN_BPS.
+    const gapBps = close > 0 ? ((this.#emaFast - this.#emaSlow) / close) * 10_000 : 0;
+    const desired: 'long' | 'flat' =
+      this.#stance === 'long'
+        ? gapBps <= SPREAD_EXIT_BPS
+          ? 'flat'
+          : 'long'
+        : gapBps >= SPREAD_MIN_BPS
+          ? 'long'
+          : 'flat';
     this.#stanceBars += 1;
     if (desired !== this.#stance && this.#stanceBars >= NET_HOLD) {
       this.#stance = desired;
@@ -296,8 +312,10 @@ class RaceBot {
   /**
    * One small trade to keep the recent pace at the guardrail's pro-rata
    * target, or null when the pace is already on target. Flat: buy a small
-   * clip. Long: close the position (a round trip). Either way the trade is
-   * big enough to count and small enough to cost little.
+   * clip. Long: sell only a small tranche — dumping the whole chassis
+   * position to mint one trade would cost a full-position round trip.
+   * Either way the trade is big enough to count and small enough to cost
+   * little.
    */
   #densityOrder(state: BarsState, barIndex: number, posQty: bigint): OrderInput | null {
     while (
@@ -311,17 +329,22 @@ class RaceBot {
     if (this.#tradeBars.length >= needed) return null;
 
     if (posQty > 0n) {
+      const value = state.value(this.#symbol, posQty);
+      const qty =
+        value <= NET_CLIP_QUOTE ? posQty : (posQty * NET_CLIP_QUOTE) / value;
       return {
         side: 'sell',
         symbol: this.#symbol,
-        qty: posQty,
+        qty: qty > 0n ? qty : posQty,
         max_slippage_bps: CAUSAL_SLIPPAGE_BPS,
       };
     }
-    // A seeded jitter on the clip size (110–129 USDC), so the net's rhythm is
-    // a property of the phase seed, never of a clock or Math.random.
-    const jitter = BigInt(Number(this.#nextRandom() % 20n)) * 1_000_000n;
-    const clip = MIN_BUY_QUOTE + 10_000_000n + jitter;
+    // A seeded jitter on the clip size (100–104 USDC), so the net's rhythm is
+    // a property of the phase seed, never of a clock or Math.random. The clip
+    // hugs the market minimum: the net's round trips are pure cost, so the
+    // cheapest legal size loses the least.
+    const jitter = BigInt(Number(this.#nextRandom() % 5n)) * 1_000_000n;
+    const clip = MIN_BUY_QUOTE + jitter;
     if (state.cash < clip) return null;
     return {
       side: 'buy',
